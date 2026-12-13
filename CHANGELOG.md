@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.2.3] - 2026-12-13
+
+### Fixed
+- **Relay binds its port before loading the Upstash snapshot.** Render
+  health-checks `/health` while the process is still walking the Redis
+  `pairs` hash (~748k fields). Waiting for that HSCAN before `listen`
+  exceeded the deploy timeout, so new deploys never became live.
+  `/health` stays 200 during the load and reports snapshot progress
+  (`loading`, `loaded`). Live contributes during the load win over
+  snapshot fields for the same key.
+
 ## [3.2.2] - 2026-10-17
 
 ### Fixed
