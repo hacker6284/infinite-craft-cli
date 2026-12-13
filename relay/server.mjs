@@ -11,7 +11,7 @@
 // Zero runtime dependencies — node:http only, Upstash via fetch.
 //
 // API (all JSON, CORS *):
-//   GET  /health          → { ok, entries }
+//   GET  /health          → { ok, entries, snapshot: { enabled, loaded, loading, lastErr } }
 //   GET  /api/stats       → { entries, uptimeSec, snapshot }
 //   POST /api/lookup      → { pairs: [[first, second], ...] }
 //                           → { results: { "<a>\0<b>": { r, e } } }
@@ -346,6 +346,7 @@ function statsPayload(now) {
     snapshot: {
       enabled: snapshot.enabled,
       loaded: snapshot.loaded,
+      loading: snapshot.loading,
       pendingFlush: dirty.size + deletedDirty.size,
       lastOkAt: snapshot.lastOkAt,
       lastErr: snapshot.lastErr,
@@ -356,6 +357,7 @@ const bootAt = Date.now();
 const snapshot = {
   enabled: Boolean(UPSTASH_URL && UPSTASH_TOKEN),
   loaded: 0,
+  loading: false,
   lastOkAt: null,
   lastErr: null,
 };
@@ -598,7 +600,10 @@ export function doTakeWork(limit, session, now, ip = "") {
 }
 
 // ── Upstash snapshot (optional backstop) ─────────────────────────────
+let upstashImpl = null;
+
 async function upstash(commands) {
+  if (upstashImpl) return upstashImpl(commands);
   const resp = await fetch(`${UPSTASH_URL}/pipeline`, {
     method: "POST",
     headers: {
@@ -611,17 +616,28 @@ async function upstash(commands) {
   return resp.json();
 }
 
-async function snapshotLoad() {
+export async function snapshotLoad() {
   if (!snapshot.enabled) return;
-  let cursor = "0";
-  do {
-    const [res] = await upstash([["HSCAN", SNAP_KEY, cursor, "COUNT", "1000"]]);
-    const [next, flat] = res.result;
-    cursor = String(next);
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      try {
-        const v = JSON.parse(flat[i + 1]);
-        if (!entries.has(flat[i]) && entries.size < MAX_ENTRIES) {
+  snapshot.loading = true;
+  try {
+    let cursor = "0";
+    do {
+      const [res] = await upstash([["HSCAN", SNAP_KEY, cursor, "COUNT", "1000"]]);
+      const [next, flat] = res.result;
+      cursor = String(next);
+      for (let i = 0; i + 1 < flat.length; i += 2) {
+        try {
+          const v = JSON.parse(flat[i + 1]);
+          // Skip keys already in RAM (live contribute during a background
+          // load) and keys healed/deleted this boot (don't resurrect them
+          // from a cursor that still has the field).
+          if (
+            entries.has(flat[i]) ||
+            deletedDirty.has(flat[i]) ||
+            entries.size >= MAX_ENTRIES
+          ) {
+            continue;
+          }
           // Nothings from a prior epoch are untrusted: skip.
           if (v.r == null && v.ne !== NOTHING_EPOCH) continue;
           const c = v.c || 1;
@@ -633,12 +649,14 @@ async function snapshotLoad() {
             reviewPending.set(flat[i], null);
           }
           snapshot.loaded++;
+        } catch {
+          /* skip corrupt field */
         }
-      } catch {
-        /* skip corrupt field */
       }
-    }
-  } while (cursor !== "0");
+    } while (cursor !== "0");
+  } finally {
+    snapshot.loading = false;
+  }
 }
 
 async function snapshotFlush() {
@@ -709,7 +727,7 @@ function dashboardHtml(s) {
     ["Self-healed", m.healed.toLocaleString()],
     ["Bounties posted / taken", `${m.bountiesPosted.toLocaleString()} / ${m.bountiesTaken.toLocaleString()}`],
     ["Reviews served", m.reviewsTaken.toLocaleString()],
-    ["Snapshot", s.snapshot.enabled ? (s.snapshot.lastErr ? "error: " + s.snapshot.lastErr : "ok") : "disabled"],
+    ["Snapshot", s.snapshot.enabled ? (s.snapshot.loading ? `loading (${s.snapshot.loaded.toLocaleString()})` : (s.snapshot.lastErr ? "error: " + s.snapshot.lastErr : "ok")) : "disabled"],
     ["Uptime", `${Math.floor(s.uptimeSec / 3600)}h ${Math.floor((s.uptimeSec % 3600) / 60)}m`],
   ];
   const cells = rows
@@ -804,7 +822,16 @@ export function makeServer() {
         return;
       }
       if (req.method === "GET" && url.pathname === "/health") {
-        send(res, 200, { ok: true, entries: entries.size });
+        send(res, 200, {
+          ok: true,
+          entries: entries.size,
+          snapshot: {
+            enabled: snapshot.enabled,
+            loaded: snapshot.loaded,
+            loading: snapshot.loading,
+            lastErr: snapshot.lastErr,
+          },
+        });
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/stats") {
@@ -894,6 +921,20 @@ export function _resetForTests() {
   bounties.clear();
   reviewPending.clear();
   for (const k of Object.keys(metrics)) metrics[k] = 0;
+  snapshot.loaded = 0;
+  snapshot.loading = false;
+  snapshot.lastOkAt = null;
+  snapshot.lastErr = null;
+  snapshot.enabled = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+  upstashImpl = null;
+}
+
+export function _snapshotForTests() {
+  return snapshot;
+}
+
+export function _setUpstashForTests(fn) {
+  upstashImpl = fn;
 }
 
 // Test hook: inspect a bounty record (lease/TTL/renewal assertions).
@@ -918,15 +959,28 @@ export function _seedForTests(a, b, fields) {
 
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop());
 if (isMain) {
-  await snapshotLoad().catch((e) => {
-    snapshot.lastErr = String(e && e.message ? e.message : e);
-  });
-  startSnapshotLoop();
   setInterval(() => pruneAll(Date.now()), 60_000).unref();
+  // Bind first so Render's port scan / /health check succeed while the
+  // Upstash HSCAN still walks a large `pairs` hash. snapshotLoad skips
+  // keys already in `entries` (and keys deleted this boot), so live
+  // contribute traffic during the load is safe. Flush loop starts after
+  // the load so a heal isn't resurrected from a stale HSCAN batch.
   makeServer().listen(PORT, () => {
     console.log(
-      `relay listening on :${PORT} — ${entries.size} entries` +
-        (snapshot.enabled ? ` (${snapshot.loaded} from snapshot)` : " (no snapshot backend)")
+      `relay listening on :${PORT}` +
+        (snapshot.enabled ? " (snapshot loading in background)" : " (no snapshot backend)")
     );
+    snapshotLoad()
+      .catch((e) => {
+        snapshot.lastErr = String(e && e.message ? e.message : e);
+      })
+      .finally(() => {
+        startSnapshotLoop();
+        if (snapshot.enabled) {
+          console.log(
+            `relay snapshot load finished — ${entries.size} entries (${snapshot.loaded} from snapshot)`
+          );
+        }
+      });
   });
 }

@@ -13,9 +13,12 @@ import {
   doTakeWork,
   doPostBounties,
   pruneBounties,
+  snapshotLoad,
   _resetForTests,
   _bountyForTests,
   _seedForTests,
+  _snapshotForTests,
+  _setUpstashForTests,
 } from "./server.mjs";
 import { beat_lapse_ms as beatLapseMs } from "./_sudo/craft.mjs";
 
@@ -288,6 +291,9 @@ test("http endpoints: health, lookup, contribute, stats, cors", async () => {
   try {
     const health = await (await fetch(`${base}/health`)).json();
     assert.equal(health.ok, true);
+    assert.equal(health.snapshot.enabled, false);
+    assert.equal(health.snapshot.loading, false);
+    assert.equal(health.snapshot.loaded, 0);
 
     const pre = await fetch(`${base}/api/lookup`, { method: "OPTIONS" });
     assert.equal(pre.status, 204);
@@ -311,6 +317,7 @@ test("http endpoints: health, lookup, contribute, stats, cors", async () => {
     const stats = await (await fetch(`${base}/api/stats`)).json();
     assert.equal(stats.entries, 1);
     assert.equal(stats.snapshot.enabled, false);
+    assert.equal(stats.snapshot.loading, false);
 
     const bad = await fetch(`${base}/api/lookup`, {
       method: "POST",
@@ -630,6 +637,100 @@ test("limit=0 assigns nothing; garbage nealOk fails closed", () => {
   beat("poster", "1.1.1.1", { runId: "r1" }, T0 + 1000);
   beat("w2", "4.4.4.4", {}, T0 + 1000);
   assert.equal(doTakeWork(5, "w2", T0 + 1000, "4.4.4.4").work.length, 1);
+});
+
+function hscanResult(cursor, fields) {
+  const flat = [];
+  for (const [k, v] of fields) flat.push(k, JSON.stringify(v));
+  return [{ result: [cursor, flat] }];
+}
+
+test("health responds while snapshot load is in flight and reports progress", async () => {
+  _resetForTests();
+  const snap = _snapshotForTests();
+  snap.enabled = true;
+  let releaseScan;
+  const scanGate = new Promise((r) => {
+    releaseScan = r;
+  });
+  _setUpstashForTests(async () => {
+    await scanGate;
+    return hscanResult("0", [
+      ["Fire" + NUL + "Water", { r: "Steam", e: "", c: 1, rv: false }],
+    ]);
+  });
+
+  const server = makeServer();
+  await new Promise((resolve) => server.listen(0, resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const load = snapshotLoad();
+    const waitStart = Date.now();
+    while (!snap.loading) {
+      if (Date.now() - waitStart > 2000) {
+        throw new Error("snapshot load never set loading=true");
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.snapshot.enabled, true);
+    assert.equal(health.snapshot.loading, true);
+    assert.equal(health.snapshot.loaded, 0);
+    assert.equal(health.entries, 0);
+
+    releaseScan();
+    await load;
+
+    const done = await (await fetch(`${base}/health`)).json();
+    assert.equal(done.ok, true);
+    assert.equal(done.snapshot.loading, false);
+    assert.equal(done.snapshot.loaded, 1);
+    assert.equal(done.entries, 1);
+    assert.equal(
+      doLookup([["Fire", "Water"]]).results["Fire" + NUL + "Water"].r,
+      "Steam"
+    );
+  } finally {
+    server.close();
+    _resetForTests();
+  }
+});
+
+test("snapshot load skips keys already in entries (live contribute wins)", async () => {
+  _resetForTests();
+  const snap = _snapshotForTests();
+  snap.enabled = true;
+  doContribute([["Fire", "Water", "Steam", ""]], "live");
+  _setUpstashForTests(async () =>
+    hscanResult("0", [
+      ["Fire" + NUL + "Water", { r: "POISON", e: "x", c: 1, rv: false }],
+    ])
+  );
+  await snapshotLoad();
+  assert.equal(
+    doLookup([["Fire", "Water"]]).results["Fire" + NUL + "Water"].r,
+    "Steam"
+  );
+  assert.equal(snap.loaded, 0);
+  _resetForTests();
+});
+
+test("snapshot load does not resurrect a key healed during the load", async () => {
+  _resetForTests();
+  const snap = _snapshotForTests();
+  snap.enabled = true;
+  doContribute([["P", "Q", "R1", ""]], "sA");
+  doContribute([["P", "Q", "R2", ""]], "sB"); // heal: delete
+  assert.equal(Object.keys(doLookup([["P", "Q"]]).results).length, 0);
+  _setUpstashForTests(async () =>
+    hscanResult("0", [["P" + NUL + "Q", { r: "R1", e: "", c: 1, rv: false }]])
+  );
+  await snapshotLoad();
+  assert.equal(Object.keys(doLookup([["P", "Q"]]).results).length, 0);
+  assert.equal(snap.loaded, 0);
+  _resetForTests();
 });
 
 test("re-beating refreshes eviction order; self-re-pull doesn't inflate metrics", async () => {
